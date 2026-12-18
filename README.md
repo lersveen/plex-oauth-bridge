@@ -1,56 +1,54 @@
 # plex-oauth-bridge
 
-A minimal, zero-dependency Go microservice that bridges **Plex PIN authentication** and **Plex Media Server membership checks** into a standard **OAuth 2.0 provider** (`authorization_code` + `S256` PKCE).
+A small Go service with no dependencies that lets users sign in with Plex through a standard OAuth 2.0 flow (authorization code grant, optional S256 PKCE). Only accounts with access to your Plex server can log in. The server owner and invited friends get different `groups`, so the client can authorize them differently.
 
-## Authentication Flow
+Any OAuth client that accepts custom authorization, token and userinfo URLs can use it. One client is supported. State is kept in memory, so run a single instance.
 
-1. User visits `https://service.yourdomain.com` › Traefik checks Tinyauth -> Tinyauth displays **Pocket ID** and **Plex** login buttons.
+## Endpoints
 
-1. Clicking **Plex** redirects the browser to `https://plex-bridge.yourdomain.com/authorize` (with `state` and optional `S256` PKCE `code_challenge`).
+- `GET /authorize` (public): creates a PIN on plex.tv, sets an `__Host-plex_flow` cookie and redirects the browser to Plex.
+- `GET /callback` (public): Plex returns the user here. The bridge checks that the account has access to `PLEX_SERVER_ID` and redirects to the client's redirect URI with an authorization code.
+- `POST /token` (internal): exchanges the code for an access token. Requires client credentials, either HTTP Basic or in the form body.
+- `GET /userinfo` (internal): returns `sub` (`plex:<id>`), `preferred_username`, `name`, `email` and `groups` for a bearer token. Scopes are ignored.
+- `GET /healthz` (internal): health check.
 
-1. `plex-oauth-bridge` creates a strong PIN on `plex.tv`, stores a short-lived flow ID in an `__Host-plex_flow` cookie, and sends the browser to `app.plex.tv/auth`.
+## Setup
 
-1. After approval, the browser returns to `/callback`. The bridge claims the PIN, verifies `PLEX_SERVER_ID` membership (and ownership) via `/api/v2/resources`, fetches the user profile, and redirects back to Tinyauth with a single-use authorization `code`.
+You need three values:
 
-1. Tinyauth calls `http://plex-bridge:3000/token` and `http://plex-bridge:3000/userinfo` over the internal Docker network, receives the user's identity and `groups`, and establishes the SSO session.
-
----
-
-## Prerequisites
-
-1. Your Plex Server Machine Identifier (`PLEX_SERVER_ID`):
-   - Sign into Plex Web, open browser DevTools -> Network, or visit `https://<local-plex-ip>:32400/identity` and copy the 40-character `machineIdentifier`.
-2. A Static UUID v4 (`PLEX_CLIENT_ID`):
-   - Generate once with `uuidgen` (e.g., `8f1d4e2a-9c3b-4d7e-8a1f-2b3c4d5e6f7a`).
-3. A Shared OAuth Client Secret:
-
-   ```sh
-   openssl rand -base64 32
-   ```
+- `PLEX_SERVER_ID`: the `machineIdentifier` from `https://<plex-ip>:32400/identity`.
+- `PLEX_CLIENT_ID`: a UUID that identifies this app to Plex. Generate one with `uuidgen`.
+- A client secret of at least 16 characters, shared with your OAuth client: `openssl rand -base64 32`.
 
 ## Configuration
 
 | Variable | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
-| `PLEX_SERVER_ID` | Yes | — | `machineIdentifier` of your Plex Media Server. |
-| `PLEX_CLIENT_ID` | Yes | — | Static UUID v4 sent as `X-Plex-Client-Identifier`. |
-| `BRIDGE_URL` | Yes | — | Public HTTPS URL of this bridge (e.g., `https://plex-bridge.yourdomain.com`). |
-| `OAUTH_CLIENT_ID` | Yes | — | OAuth 2.0 Client ID configured in Tinyauth (e.g., `tinyauth-plex`). |
-| `OAUTH_CLIENT_SECRET_FILE` | Yes* | — | Path to Docker Secret file containing the OAuth client secret (>= 16 chars). |
-| `OAUTH_CLIENT_SECRET` | Yes* | — | Plaintext fallback if `OAUTH_CLIENT_SECRET_FILE` is not used. |
-| `OAUTH_REDIRECT_URI` | Yes | — | Exact Tinyauth callback URL (e.g., `https://tinyauth.yourdomain.com/api/oauth/callback/plex`). |
-| `PLEX_PRODUCT` | No | `Plex SSO` | Application name shown to users on the Plex consent screen. |
-| `OWNER_GROUPS` | No | `plex-members,plex-owner,admins` | Comma-separated groups emitted when `owned == true` on the Plex server. |
-| `MEMBER_GROUPS` | No | `plex-members` | Comma-separated groups emitted for invited/shared Plex server members. |
-| `LISTEN_ADDR` | No | `:3000` | Internal HTTP bind address. |
+| `PLEX_SERVER_ID` | yes | | Machine identifier of your Plex server. |
+| `PLEX_CLIENT_ID` | yes | | UUID sent to Plex as `X-Plex-Client-Identifier`. |
+| `BRIDGE_URL` | yes | | Public HTTPS origin of the bridge, without path (e.g. `https://plex-bridge.example.com`). |
+| `OAUTH_CLIENT_ID` | yes | | Client ID your OAuth client uses. |
+| `OAUTH_CLIENT_SECRET_FILE` | yes* | | File containing the client secret. Takes precedence over `OAUTH_CLIENT_SECRET`. |
+| `OAUTH_CLIENT_SECRET` | yes* | | Client secret as plain text. |
+| `OAUTH_REDIRECT_URI` | yes | | Exact redirect URL of your OAuth client. |
+| `PLEX_PRODUCT` | no | `Plex SSO` | App name shown on the Plex login screen. |
+| `OWNER_GROUPS` | no | `plex-members,plex-owner,admins` | Groups for the server owner. |
+| `MEMBER_GROUPS` | no | `plex-members` | Groups for everyone else with access. |
+| `TRUSTED_PROXIES` | no | | Comma-separated CIDRs or IPs of your reverse proxies. `X-Forwarded-For` is only used for rate limiting when the request comes from one of these. |
+| `LISTEN_ADDR` | no | `:3000` | Address to listen on. |
 
-## Docker Compose example
+\* One of the two is required.
+
+## Deployment
+
+The bridge serves plain HTTP, so put it behind a reverse proxy that terminates TLS. Expose only `/authorize` and `/callback`; the OAuth client calls `/token` and `/userinfo` over an internal network.
+
+Example with Docker Compose and Traefik:
 
 ```yaml
 services:
   plex-bridge:
-    build: .
-    image: plex-oauth-bridge:latest
+    image: ghcr.io/lersveen/plex-oauth-bridge:latest
     container_name: plex-bridge
     restart: unless-stopped
     read_only: true
@@ -63,94 +61,56 @@ services:
     environment:
       PLEX_SERVER_ID: "0123456789abcdef0123456789abcdef01234567"
       PLEX_CLIENT_ID: "8f1d4e2a-9c3b-4d7e-8a1f-2b3c4d5e6f7a"
-      PLEX_PRODUCT: "Plex SSO"
-      BRIDGE_URL: "[https://plex-bridge.yourdomain.com](https://plex-bridge.yourdomain.com)"
-      OAUTH_CLIENT_ID: "tinyauth-plex"
+      BRIDGE_URL: "https://plex-bridge.example.com"
+      OAUTH_CLIENT_ID: "plex-bridge-client"
       OAUTH_CLIENT_SECRET_FILE: "/run/secrets/plex_bridge_secret"
-      OAUTH_REDIRECT_URI: "https://tinyauth.yourdomain.com/api/oauth/callback/plex"
-      OWNER_GROUPS: "plex-members,plex-owner,admins"
-      MEMBER_GROUPS: "plex-members"
+      OAUTH_REDIRECT_URI: "https://app.example.com/oauth/callback"
+      TRUSTED_PROXIES: "172.18.0.0/16" # subnet of the Docker network shared with Traefik
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.plex-bridge.rule=Host(`plex-bridge.yourdomain.com`) && (Path(`/authorize`) || Path(`/callback`))"
+      - "traefik.http.routers.plex-bridge.rule=Host(`plex-bridge.example.com`) && (Path(`/authorize`) || Path(`/callback`))"
       - "traefik.http.routers.plex-bridge.entrypoints=websecure"
       - "traefik.http.routers.plex-bridge.tls=true"
       - "traefik.http.services.plex-bridge.loadbalancer.server.port=3000"
 
-  tinyauth:
-    image: ghcr.io/pocket-id/pocket-id:latest
-    container_name: tinyauth
-    restart: unless-stopped
-    secrets:
-      - plex_bridge_secret
-      - pocketid_client_secret
-    volumes:
-      - tinyauth_data:/data
-    environment:
-      TINYAUTH_OAUTH_PROVIDERS_PLEX_NAME: "Plex"
-      TINYAUTH_OAUTH_PROVIDERS_PLEX_CLIENTID: "tinyauth-plex"
-      TINYAUTH_OAUTH_PROVIDERS_PLEX_CLIENTSECRETFILE: "/run/secrets/plex_bridge_secret"
-      TINYAUTH_OAUTH_PROVIDERS_PLEX_AUTHURL: "https://plex-bridge.yourdomain.com/authorize"
-      TINYAUTH_OAUTH_PROVIDERS_PLEX_TOKENURL: "http://plex-bridge:3000/token"
-      TINYAUTH_OAUTH_PROVIDERS_PLEX_USERINFOURL: "http://plex-bridge:3000/userinfo"
-      TINYAUTH_OAUTH_PROVIDERS_PLEX_REDIRECTURL: "https://tinyauth.yourdomain.com/api/oauth/callback/plex"
-      TINYAUTH_OAUTH_PROVIDERS_PLEX_SCOPES: name email groups
-  app:
-    image: nginxinc/nginx-unprivileged:alpine-slim
-    labels:
-      - "traefik.enable=true"
-      - "traefik.http.routers.app.rule=Host(`app.yourdomain.com`)"
-      - "traefik.http.routers.app.entrypoints=websecure"
-      - "traefik.http.routers.app.tls=true"
-      - "traefik.http.routers.app.middlewares=tinyauth@docker"
-      - "traefik.http.services.app.loadbalancer.server.port=8080"
-      - "tinyauth.apps.app.oauth.groups=admins,plex-members"
-
-volumes:
-  tinyauth_data:
-
 secrets:
   plex_bridge_secret:
     file: ./secrets/plex_bridge_secret.txt
-  pocketid_client_secret:
-    file: ./secrets/pocketid_client_secret.txt
 ```
 
----
+Configure your OAuth client with:
 
-## Per-App Access Control Patterns
+- Authorization URL: `https://plex-bridge.example.com/authorize`
+- Token URL: `http://plex-bridge:3000/token`
+- Userinfo URL: `http://plex-bridge:3000/userinfo`
+- The same client ID, secret and redirect URI as the bridge.
 
-Because Tinyauth evaluates `tinyauth.apps.<app>.oauth.groups` against the `groups` array returned by whichever OAuth provider the user chose:
+## Tinyauth
 
-- **Shared Media Tools (Pocket ID `admins` OR any shared Plex friend):**
-  ```yaml
-  labels:
-    - "tinyauth.apps.requests.config.domain=requests.yourdomain.com"
-    - "tinyauth.apps.requests.oauth.groups=admins,plex-members"
-  ```
-- **Admin Infrastructure (Pocket ID `admins` OR Plex server owner, excluding invited Plex friends):**
-  ```yaml
-  labels:
-    - "tinyauth.apps.sonarr.config.domain=sonarr.yourdomain.com"
-    - "tinyauth.apps.sonarr.oauth.groups=admins"
-  ```
+[Tinyauth](https://github.com/steveiliop56/tinyauth) can use the bridge as a custom provider:
+
+```yaml
+environment:
+  TINYAUTH_OAUTH_PROVIDERS_PLEX_NAME: "Plex"
+  TINYAUTH_OAUTH_PROVIDERS_PLEX_CLIENTID: "plex-bridge-client"
+  TINYAUTH_OAUTH_PROVIDERS_PLEX_CLIENTSECRETFILE: "/run/secrets/plex_bridge_secret"
+  TINYAUTH_OAUTH_PROVIDERS_PLEX_AUTHURL: "https://plex-bridge.example.com/authorize"
+  TINYAUTH_OAUTH_PROVIDERS_PLEX_TOKENURL: "http://plex-bridge:3000/token"
+  TINYAUTH_OAUTH_PROVIDERS_PLEX_USERINFOURL: "http://plex-bridge:3000/userinfo"
+  TINYAUTH_OAUTH_PROVIDERS_PLEX_REDIRECTURL: "https://tinyauth.example.com/api/oauth/callback/plex"
+  TINYAUTH_OAUTH_PROVIDERS_PLEX_SCOPES: name email groups
+```
+
+Set the bridge's `OAUTH_REDIRECT_URI` to the same redirect URL. To restrict an app to the Plex owner, use a label like `tinyauth.apps.<app>.oauth.groups=admins`; use `plex-members` to allow invited friends too.
 
 ## Development
 
-Run the unit test suite:
-
-```bash
-go test -v -race ./...
-```
-
-Build and verify the container image locally:
-
-```bash
+```sh
+go test -race ./...
 docker build -t plex-oauth-bridge:local .
 ```
 
-## Security Notes
+## Security notes
 
-- **Trust Forwarding Headers at the Edge:** Ensure Traefik is configured so untrusted external clients cannot spoof `X-Forwarded-For` (used for per-IP rate limiting on `/authorize` and `/callback`).
-- **Keep `/token` and `/userinfo` Internal:** The Traefik router rule in the example (`Path("/authorize") || Path("/callback")`) blocks external traffic from reaching paths like `/token`, `/userinfo`, and `/healthz`.
-- **Single-Use Credentials:** Flow cookies (`__Host-plex_flow`, 10m TTL), authorization codes (60s TTL), and bearer access tokens (2m TTL) are deleted from memory immediately upon first consumption.
+- Authorization codes are single-use and expire after 60 seconds. Access tokens expire after 2 minutes. Login flows (the `__Host-plex_flow` cookie) expire after 10 minutes. Everything is held in memory only.
+- `/authorize` and `/callback` are rate limited per client IP. Set `TRUSTED_PROXIES` when running behind a proxy, otherwise all users share the proxy's address and one rate limit.

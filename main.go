@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -46,6 +47,7 @@ type Config struct {
 	RedirectURI    string
 	OwnerGroups    []string
 	MemberGroups   []string
+	TrustedProxies []netip.Prefix
 	ListenAddr     string
 	PlexAPIBaseURL string
 	PlexWebAuthURL string
@@ -119,6 +121,21 @@ func splitCSV(raw string, fallback []string) []string {
 	return out
 }
 
+// parseProxies accepts a comma-separated list of CIDRs or single IPs.
+func parseProxies(raw string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, p := range splitCSV(raw, nil) {
+		if pfx, err := netip.ParsePrefix(p); err == nil {
+			out = append(out, pfx.Masked())
+		} else if addr, err := netip.ParseAddr(p); err == nil {
+			out = append(out, netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()))
+		} else {
+			return nil, fmt.Errorf("TRUSTED_PROXIES: invalid CIDR or IP %q", p)
+		}
+	}
+	return out, nil
+}
+
 func loadConfig() (Config, error) {
 	var cfg Config
 	cfg.PlexServerID = envOr("PLEX_SERVER_ID", "")
@@ -140,9 +157,15 @@ func loadConfig() (Config, error) {
 		return cfg, errors.New("OAUTH_CLIENT_ID and OAUTH_REDIRECT_URI are required")
 	}
 
+	proxies, err := parseProxies(os.Getenv("TRUSTED_PROXIES"))
+	if err != nil {
+		return cfg, err
+	}
+	cfg.TrustedProxies = proxies
+
 	bu, err := url.Parse(cfg.BridgeURL)
-	if err != nil || bu.Scheme != "https" || bu.Host == "" || bu.User != nil {
-		return cfg, errors.New("BRIDGE_URL must be a valid https:// URL")
+	if err != nil || bu.Scheme != "https" || bu.Host == "" || cfg.BridgeURL != "https://"+bu.Host {
+		return cfg, errors.New("BRIDGE_URL must be an https:// origin without credentials, path, query or fragment")
 	}
 	ru, err := url.Parse(cfg.RedirectURI)
 	if err != nil || (ru.Scheme != "https" && ru.Scheme != "http") || ru.Host == "" || ru.User != nil {
@@ -255,19 +278,39 @@ func verifyPKCE(challenge, verifier string) bool {
 	return constEq(challenge, computed)
 }
 
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := strings.IndexByte(xff, ','); i >= 0 {
-			xff = xff[:i]
-		}
-		if ip := strings.TrimSpace(xff); ip != "" {
-			return ip
+func (b *Bridge) isTrustedProxy(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	for _, p := range b.cfg.TrustedProxies {
+		if p.Contains(addr) {
+			return true
 		}
 	}
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+	return false
+}
+
+// clientIP returns the peer address, and only honours X-Forwarded-For when the
+// peer is a trusted proxy. The header is walked right to left so that entries
+// supplied by the client (the left side) can never be chosen.
+func (b *Bridge) clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	peer, err := netip.ParseAddr(host)
+	if err != nil || !b.isTrustedProxy(peer) {
 		return host
 	}
-	return r.RemoteAddr
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for i := len(hops) - 1; i >= 0; i-- {
+		hop, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+		if err != nil {
+			return host
+		}
+		if !b.isTrustedProxy(hop) {
+			return hop.Unmap().String()
+		}
+	}
+	return host
 }
 
 func (b *Bridge) allowIP(ip string) bool {
@@ -293,7 +336,7 @@ func (b *Bridge) allowIP(ip string) bool {
 
 func (b *Bridge) rateLimited(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !b.allowIP(clientIP(r)) {
+		if !b.allowIP(b.clientIP(r)) {
 			w.Header().Set("Retry-After", "60")
 			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
 			return
@@ -611,7 +654,6 @@ func (b *Bridge) handleUserInfo(w http.ResponseWriter, r *http.Request) {
 	now := b.now()
 	b.mu.Lock()
 	entry, ok := b.tokens[rawTok]
-	delete(b.tokens, rawTok) // one-time token consumption
 	b.mu.Unlock()
 
 	if !ok || now.After(entry.ExpiresAt) {

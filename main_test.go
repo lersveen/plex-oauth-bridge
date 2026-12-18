@@ -318,11 +318,18 @@ func TestOwnerVsFriendGroupMappingAndNonMemberRejection(t *testing.T) {
 				t.Fatalf("groups = %v, want %v", ui.Groups, tc.wantGroups)
 			}
 
-			// One-time access token cannot be reused.
+			// Bearer token stays valid until it expires, then is rejected.
 			uiRec2 := httptest.NewRecorder()
 			h.ServeHTTP(uiRec2, uiReq)
-			if uiRec2.Code != http.StatusUnauthorized {
-				t.Fatalf("expected 401 on access token replay, got %d", uiRec2.Code)
+			if uiRec2.Code != http.StatusOK {
+				t.Fatalf("expected 200 on repeated /userinfo within TTL, got %d", uiRec2.Code)
+			}
+
+			br.now = func() time.Time { return time.Now().Add(tokenTTL + time.Second) }
+			uiRec3 := httptest.NewRecorder()
+			h.ServeHTTP(uiRec3, uiReq)
+			if uiRec3.Code != http.StatusUnauthorized {
+				t.Fatalf("expected 401 on expired access token, got %d", uiRec3.Code)
 			}
 		})
 	}
@@ -406,5 +413,74 @@ func TestTraefikPathRestrictionsAndSecretFile(t *testing.T) {
 	}
 	if !limited {
 		t.Fatal("expected 429 Too Many Requests on /authorize flood")
+	}
+}
+
+func TestClientIPTrustsForwardedForOnlyFromTrustedProxies(t *testing.T) {
+	proxies, err := parseProxies("172.18.0.0/16, 10.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	br := newTestBridge(t, "")
+	br.cfg.TrustedProxies = proxies
+
+	cases := []struct {
+		name, remote, xff, want string
+	}{
+		{"untrusted peer cannot spoof", "203.0.113.9:1111", "198.51.100.1", "203.0.113.9"},
+		{"trusted proxy, single hop", "172.18.0.5:1111", "198.51.100.1", "198.51.100.1"},
+		{"client-supplied entries are ignored", "172.18.0.5:1111", "6.6.6.6, 198.51.100.1", "198.51.100.1"},
+		{"trusted hops are skipped", "172.18.0.5:1111", "198.51.100.1, 10.0.0.1", "198.51.100.1"},
+		{"malformed header falls back to peer", "172.18.0.5:1111", "not-an-ip", "172.18.0.5"},
+		{"missing header falls back to peer", "172.18.0.5:1111", "", "172.18.0.5"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/authorize", nil)
+			r.RemoteAddr = tc.remote
+			if tc.xff != "" {
+				r.Header.Set("X-Forwarded-For", tc.xff)
+			}
+			if got := br.clientIP(r); got != tc.want {
+				t.Fatalf("clientIP = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	if _, err := parseProxies("nonsense"); err == nil {
+		t.Fatal("expected error for invalid TRUSTED_PROXIES entry")
+	}
+}
+
+func TestLoadConfigBridgeURLMustBeOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		url string
+		ok  bool
+	}{
+		{"https://plex-bridge.example.com", true},
+		{"https://plex-bridge.example.com/", true},
+		{"https://plex-bridge.example.com:8443", true},
+		{"http://plex-bridge.example.com", false},
+		{"https://plex-bridge.example.com/sub", false},
+		{"https://plex-bridge.example.com?x=1", false},
+		{"https://plex-bridge.example.com#frag", false},
+		{"https://user:pw@plex-bridge.example.com", false},
+		{"[https://plex-bridge.example.com](https://plex-bridge.example.com)", false},
+	} {
+		t.Run(tc.url, func(t *testing.T) {
+			t.Setenv("PLEX_SERVER_ID", "srv-1")
+			t.Setenv("PLEX_CLIENT_ID", "cli-1")
+			t.Setenv("BRIDGE_URL", tc.url)
+			t.Setenv("OAUTH_CLIENT_ID", "tinyauth-plex")
+			t.Setenv("OAUTH_CLIENT_SECRET", "0123456789abcdef-secret")
+			t.Setenv("OAUTH_REDIRECT_URI", "https://tinyauth.example.com/cb")
+			cfg, err := loadConfig()
+			if (err == nil) != tc.ok {
+				t.Fatalf("loadConfig err = %v, want ok=%v", err, tc.ok)
+			}
+			if tc.ok && strings.HasSuffix(cfg.BridgeURL, "/") {
+				t.Fatalf("BridgeURL not normalised: %q", cfg.BridgeURL)
+			}
+		})
 	}
 }

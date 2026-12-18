@@ -5,5 +5,8 @@
 go.work
 go.work.sum
 
+# Node tooling (semantic-release)
+node_modules/
+
 # env file
 .env
